@@ -3,7 +3,7 @@
 Used to sign adverts and to label outgoing group messages.
 """
 
-from cryptography import ed25519, serialization, hashes
+from cryptography import ed25519, hashes, serialization
 
 from net.meshcore.x25519 import key_exchange
 
@@ -18,6 +18,9 @@ class Identity:
             encoding=serialization.Encoding.Raw,
             format=serialization.PublicFormat.Raw,
         )
+        # Orlp/MeshCore 64-byte private key (scalar + suffix); calcSharedSecret
+        # uses the first 32 bytes in ed25519_key_exchange.
+        self._orlp_private = None
         # X25519 shared secrets are deterministic per peer; cache them since the
         # pure-Python scalar multiplication is relatively expensive.
         self._secret_cache = {}
@@ -44,19 +47,30 @@ class Identity:
         """Ed25519-sign a message, returning 64 bytes."""
         return self.private_key.sign(message)
 
+    def _orlp_private_key(self) -> bytes:
+        """64-byte private key as orlp `ed25519_create_keypair` builds it."""
+        if self._orlp_private is None:
+            seed = self.private_raw()
+            # The badge hashlib build has SHA-256 only. cryptography provides SHA-512.
+            digest_ctx = hashes.Hash(hashes.SHA512())
+            digest_ctx.update(seed)
+            digest = digest_ctx.finalize()
+            scalar = bytearray(digest[:32])
+            scalar[0] &= 248
+            scalar[31] &= 63
+            scalar[31] |= 64
+            self._orlp_private = bytes(scalar) + digest[32:64]
+        return self._orlp_private
+
     def shared_secret(self, peer_public_key) -> bytes:
         """Return the 32-byte MeshCore shared secret with a peer.
 
-        Equivalent to MeshCore's `ed25519_key_exchange`: X25519 ECDH between
-        our identity and the peer's Ed25519 public key. The result is cached
-        per peer because the pure-Python scalar multiplication is expensive.
+        Matches MeshCore `LocalIdentity::calcSharedSecret` → orlp
+        `ed25519_key_exchange` (first 32 bytes of the expanded private key).
         """
         peer = bytes(peer_public_key)
         secret = self._secret_cache.get(peer)
         if secret is None:
-            # X25519 private scalar = SHA512(seed)[:32] (clamped inside x25519).
-            digest = hashes.Hash(hashes.SHA512())
-            digest.update(self.private_raw())
-            secret = key_exchange(digest.finalize()[:32], peer)
+            secret = key_exchange(self._orlp_private_key()[:32], peer)
             self._secret_cache[peer] = secret
         return secret

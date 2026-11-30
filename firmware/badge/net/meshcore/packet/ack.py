@@ -14,4 +14,5 @@ class Ack(Packet):
     payload_type = PayloadType.ACK
 
     def __init__(self, ack_hash, route_type=RouteType.FLOOD):
-        super().__init__(bytes(ack_hash)[:4], route_type)
+        # MeshCore sends 4 hash bytes plus two extra (pad + random), 6 total.
+        super().__init__(bytes(ack_hash)[:6], route_type)

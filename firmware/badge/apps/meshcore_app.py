@@ -4,6 +4,7 @@ from collections import deque, namedtuple
 import asyncio as aio
 import binascii
 import lvgl
+import random
 import time
 from apps.base_app import BaseApp
 from hardware.datafile import DataFile
@@ -40,6 +41,14 @@ APP_NAME = "MeshCore"
 MAX_MESSAGE_LEN = 130
 PACKET_BUFFER_LEN = 10
 
+# Flood retries for a direct message. Official MeshCore sends the same
+# timestamp and text four times (attempt 0..3 in the low flags bits). The wait
+# between them is MyMesh::calcFloodTimeoutMillisFor: 500 + 16 * airtime_ms.
+DM_MAX_ATTEMPTS = 4
+# One PATH+ACK after TXT_ACK_DELAY. Extra copies are a direct-path multi-ack;
+# the firmware default for that count is 0, so a flooded DM gets a single ACK.
+ACK_DELAY_MS = 200
+
 # Application modes. MENU is the landing screen reached via F4.
 MODE_MENU = 0
 MODE_CHANNELS = 1
@@ -53,6 +62,13 @@ MODE_CONTACT_DETAILS = 8
 MODE_DM_CHAT = 9
 MODE_ANALYSER = 10
 
+MAIN_MENU_ITEMS = (
+    (MODE_CHANNELS, "Channels"),
+    (MODE_DM, "Direct messages"),
+    (MODE_ADVERT, "Advert"),
+    (MODE_ANALYSER, "Packet analyser"),
+)
+
 # Built-in channels that may not be deleted, identified by their key (hex).
 PROTECTED_CHANNELS = (PUBLIC_KEY,)
 
@@ -62,6 +78,8 @@ ChannelMessage = namedtuple(
 )
 
 # A single direct message (1:1). `outgoing` marks messages we sent.
+# One row is updated in place across flood retries: timestamp and text stay
+# put, `ack_hash` / `ack_hashes` track the attempt currently on the air.
 class DirectMessage:
     def __init__(self, recv_time, msg_time, outgoing, text, ack_hash=None, delivered=False):
         self.recv_time = recv_time
@@ -70,6 +88,12 @@ class DirectMessage:
         self.text = text
         self.ack_hash = ack_hash
         self.delivered = delivered
+        self.peer_key = None
+        self.attempt = 0
+        self.ack_hashes = []
+        self.next_retry_at = 0.0
+        if ack_hash:
+            self.ack_hashes.append(bytes(ack_hash)[:4])
 
 class MeshcoreApp(BaseApp):
     def __init__(self, name: str, badge):
@@ -105,10 +129,18 @@ class MeshcoreApp(BaseApp):
         # Recent (sender_key, timestamp, text) keys to drop duplicate DMs that
         # arrive from sender retransmits / flood paths before our ACK lands.
         self._recent_dm = deque([], 30)
+        self._dm_status_key = None
+        self._dm_info = False
+        # Earliest time another DM retry may go on the air. Keeps two due
+        # retries from transmitting back-to-back.
+        self._dm_retry_quiet_until = 0.0
         # Channel view state
         self.active_channel_id = None
         self.compose_active = False
         self._view_msg_count = -1
+        # Identity of the newest row last drawn. A full deque stays at
+        # channel_buffer_len, so the count alone never changes again.
+        self._view_msg_tail = None
         # Add-channel flow state
         self.add_step = "type"   # "type" -> "name" -> "key"
         self.add_kind = None     # "public" or "private"
@@ -120,6 +152,8 @@ class MeshcoreApp(BaseApp):
         self.identity = None
         # Info about the most recently sent advert, for display.
         self.last_advert = None
+        self._menu_sel = 0
+        self._menu_labels = []
         # Some singletons
         self.node_name = None
 
@@ -244,6 +278,8 @@ class MeshcoreApp(BaseApp):
             self._store_direct_message(packet, recv_time)
         elif packet.payload_type == PayloadType.ACK:
             self._process_ack(packet)
+        elif packet.payload_type == PayloadType.MULTIPART:
+            self._process_multipart(packet)
         elif packet.payload_type == PayloadType.PATH:
             self._process_path(packet)
 
@@ -251,6 +287,14 @@ class MeshcoreApp(BaseApp):
         if len(packet.payload) >= 4:
             ack_hash = packet.payload[:4]
             self._mark_delivered(ack_hash)
+
+    def _process_multipart(self, packet):
+        """A repeated direct ACK: high nibble is copies still to come."""
+        if len(packet.payload) < 5:
+            return
+        if (packet.payload[0] & 0x0F) != PayloadType.ACK:
+            return
+        self._mark_delivered(packet.payload[1:5])
 
     def _process_path(self, packet):
         from net.meshcore.packet.path_return import PathReturn
@@ -260,13 +304,33 @@ class MeshcoreApp(BaseApp):
                 ack_hash = decoded.extra[:4]
                 self._mark_delivered(ack_hash)
 
+    def _dm_ack_matches(self, msg, ack_hash):
+        """True if this ACK is for any attempt of `msg`.
+
+        Each retry changes the flags byte, so the hash changes too. A late ACK
+        for an earlier attempt still means the text was delivered.
+        """
+        if msg.ack_hashes:
+            for prev in msg.ack_hashes:
+                if bytes(prev)[:4] == ack_hash:
+                    return True
+        return bool(msg.ack_hash) and bytes(msg.ack_hash)[:4] == ack_hash
+
     def _mark_delivered(self, ack_hash):
+        """Match the first 4 bytes of an ACK. MeshCore may append extra bytes."""
+        ack_hash = bytes(ack_hash)[:4]
+        if len(ack_hash) < 4:
+            return
         for thread in self.dm_messages.values():
             for msg in thread:
-                if msg.outgoing and msg.ack_hash == ack_hash:
+                if msg.outgoing and not msg.delivered and self._dm_ack_matches(msg, ack_hash):
                     msg.delivered = True
+                    msg.next_retry_at = 0
                     self._view_msg_count = -1
+                    self._dm_status_key = None
                     print("[MeshCore] Delivered", ack_hash.hex())
+                    return
+        print("[MeshCore] ACK unmatched", ack_hash.hex())
 
     def _store_direct_message(self, packet, recv_time):
         """Decode a direct message addressed to us, ACK it, and store it."""
@@ -285,34 +349,41 @@ class MeshcoreApp(BaseApp):
             DirectMessage(recv_time, decoded.timestamp, False, decoded.text))
         print("[MeshCore] DM from '{}': {}".format(decoded.sender_name, decoded.text))
 
-    def _send_dm_ack(self, packet, decoded):
-        """Reply to a received DM, delayed so the sender is back in RX.
+    def _ack_blob(self, ack_hash):
+        """6-byte ACK MeshCore puts in a PATH return or a bare ACK.
 
-        For flood-routed messages we return a PATH packet (with the ACK embedded)
-        so the sender learns the route to us and can switch to direct routing,
-        reducing flood noise on the mesh. For already-direct messages we send a
-        plain ACK.
+        The last byte is random so a repeat is a new packet and repeaters
+        forward it instead of dropping it as already seen.
         """
+        return bytes(ack_hash[:4]) + bytes([0, random.getrandbits(8)])
+
+    def _build_dm_ack(self, packet, decoded):
         is_flood = packet.route_type in (RouteType.FLOOD, RouteType.TRANSPORT_FLOOD)
+        ack_blob = self._ack_blob(decoded.ack_hash)
+        if is_flood:
+            peer = bytes.fromhex(decoded.sender_key)
+            path_len_byte = (((packet.hash_size - 1) & 0x03) << 6) \
+                | (packet.hop_count & 0x3F)
+            return PathReturn(
+                self.identity, peer, packet.path, path_len_byte,
+                PayloadType.ACK, ack_blob).to_bytes()
+        return Ack(ack_blob).to_bytes()
+
+    def _send_dm_ack(self, packet, decoded):
+        """Reply once, after TXT_ACK_DELAY, so the sender is back in RX."""
         try:
-            if is_flood:
-                peer = bytes.fromhex(decoded.sender_key)
-                path_len_byte = (((packet.hash_size - 1) & 0x03) << 6) \
-                    | (packet.hop_count & 0x3F)
-                reply = PathReturn(
-                    self.identity, peer, packet.path, path_len_byte,
-                    PayloadType.ACK, decoded.ack_hash).to_bytes()
-            else:
-                reply = Ack(decoded.ack_hash).to_bytes()
-        except Exception as e:
-            import sys
-            print("[MeshCore] ACK/path build failed:", e)
-            sys.print_exception(e)
-            return
-        try:
-            aio.create_task(self._delayed_send(reply, 200))
+            aio.create_task(self._send_ack_after_delay(packet, decoded))
         except Exception as e:
             print("[MeshCore] ACK schedule error:", e)
+
+    async def _send_ack_after_delay(self, packet, decoded):
+        try:
+            await aio.sleep_ms(ACK_DELAY_MS)
+            reply = self._build_dm_ack(packet, decoded)
+            print("[MeshCore] ACK")
+            await self.badge.lora.send(reply)
+        except Exception as e:
+            print("[MeshCore] ACK send error:", e)
 
     async def _delayed_send(self, packet, delay_ms):
         try:
@@ -343,17 +414,35 @@ class MeshcoreApp(BaseApp):
         if not decoded:
             return
         channel_id, room_name, sender, text, msg_time = decoded
-        message = ChannelMessage(recv_time, msg_time, sender, text, rssi, snr)
         channel = self.channels.get(channel_id)
         if channel is None:
             channel = deque([], self.channel_buffer_len)
             self.channels[channel_id] = channel
         self.channel_names[channel_id] = room_name
+        # Flood repeats and our own echo share sender, timestamp and text.
+        if self._channel_message_seen(channel, sender, msg_time, text):
+            print("[MeshCore] Dropped duplicate '{}' from {}".format(room_name, sender))
+            return
+        message = ChannelMessage(recv_time, msg_time, sender, text, rssi, snr)
         channel.append(message)
         print(
             f"[MeshCore] Stored '{room_name}' msg (channel now has {len(channel)}). "
             f"Known channels: {list(self.channel_names.values())}"
         )
+
+    def _channel_message_seen(self, channel, sender, msg_time, text):
+        """True if this channel already holds the same flood copy.
+
+        Retransmits differ in RSSI and receive time; the embedded timestamp does not.
+        """
+        for existing in channel:
+            if (
+                existing.sender == sender
+                and existing.msg_time == msg_time
+                and existing.text == text
+            ):
+                return True
+        return False
 
     # ------------------------------------------------------------------
     # App lifecycle
@@ -367,18 +456,22 @@ class MeshcoreApp(BaseApp):
         super().switch_to_background()
 
     def run_foreground(self):
+        # Retries are due on a timer. Pump them before input handling so a
+        # keypress in another screen cannot stall the next flood.
+        self._service_dm_retries()
         # F5 always returns to the main badge menu.
         if self.badge.keyboard.f5():
             self.badge.display.clear()
             self.switch_to_background()
             return
 
-        # F4 is the menu button everywhere except at the main menu, where it opens the analyser
-        if self.badge.keyboard.f4():
-            if self.mode == MODE_MENU:
-                self._set_mode(MODE_ANALYSER)
-            else:
-                self._set_mode(MODE_MENU)
+        # F4 returns to the MeshCore main menu from sub-screens.
+        if (
+            self.badge.keyboard.f4()
+            and self.mode != MODE_MENU
+            and not self.compose_active
+        ):
+            self._set_mode(MODE_MENU)
 
         # Dispatch contextual input to the active mode.
         if self.mode == MODE_MENU:
@@ -403,6 +496,11 @@ class MeshcoreApp(BaseApp):
             self._run_advert()
         elif self.mode == MODE_ANALYSER:
             self._run_analyser()
+
+    def run_background(self):
+        # Keep flooding a DM that is still waiting on its ACK after the user
+        # leaves the chat. The send itself is an async LoRa task.
+        self._service_dm_retries()
 
     # ------------------------------------------------------------------
     # Mode switching / screen building
@@ -446,17 +544,18 @@ class MeshcoreApp(BaseApp):
 
     def _build_menu(self):
         self.page = PageButBetter()
-        self.page.create_infobar(["MeshCore", "Main Menu"])
+        self.page.create_infobar(["MeshCore", "Up/Dn select"])
         self.page.create_content()
-        self._content_label(
-            "Select a mode:\n"
-            "F1  Channels  - browse decoded channel messages\n"
-            "F2  Direct Msg - send/read direct messages\n"
-            "F3  Advert     - broadcast this node's identity\n"
-            "F4  Analyser   - inspect raw packet traffic"
-        )
-        self.page.create_menubar(["Channels", "Direct", "Advert", "Analyser", "Home"])
+        self._menu_labels = []
+        self._draw_main_menu()
+        self.page.create_menubar(["Open", "", "", "", "Home"])
         self.page.replace_screen()
+
+    def _draw_main_menu(self):
+        for label in self._menu_labels:
+            label.delete()
+        rows = [title for _mode, title in MAIN_MENU_ITEMS]
+        self._menu_labels = self._render_list(rows, self._menu_sel, "(empty)")
 
     def _refresh_channel_order(self):
         """Build the ordered list of channels: every configured channel, plus any
@@ -554,19 +653,27 @@ class MeshcoreApp(BaseApp):
         self.page.create_content()
         self.page.add_message_rows(1, left_width=90)
         self._view_msg_count = -1
+        self._view_msg_tail = None
         self._refresh_channel_view()
         self.page.create_menubar(["Transmit", "", "Back", "Menu", "Home"])
         self.page.replace_screen()
 
     def _refresh_channel_view(self):
-        """Re-populate the message table only when the message count changed.
+        """Re-populate the message table when the visible history changes.
 
-        Each row is rendered as: time (HH:MM) | "sender: text"."""
+        Each row is rendered as: time (HH:MM) | "sender: text".
+
+        Once a channel holds channel_buffer_len messages, a new one drops the
+        oldest and the length stays put. Compare the newest message object as
+        well, or the open view never draws again.
+        """
         msgs = self.channels.get(self.active_channel_id)
         count = len(msgs) if msgs else 0
-        if count == self._view_msg_count:
+        tail = msgs[-1] if count else None
+        if count == self._view_msg_count and tail is self._view_msg_tail:
             return
         self._view_msg_count = count
+        self._view_msg_tail = tail
         if not msgs:
             self.page.populate_message_rows([("", "No messages yet on this channel.")])
             return
@@ -702,14 +809,16 @@ class MeshcoreApp(BaseApp):
     # Per-mode input handling
     # ------------------------------------------------------------------
     def _run_menu(self):
+        key = self.badge.keyboard.read_key()
+        n = len(MAIN_MENU_ITEMS)
+        if key == self.badge.keyboard.UP:
+            self._menu_sel = max(0, self._menu_sel - 1)
+            self._draw_main_menu()
+        elif key == self.badge.keyboard.DOWN:
+            self._menu_sel = min(n - 1, self._menu_sel + 1)
+            self._draw_main_menu()
         if self.badge.keyboard.f1():
-            self._set_mode(MODE_CHANNELS)
-        elif self.badge.keyboard.f2():
-            self._set_mode(MODE_DM)
-        elif self.badge.keyboard.f3():
-            self._set_mode(MODE_ADVERT)
-        elif self.badge.keyboard.f4():
-            self._set_mode(MODE_ANALYSER)
+            self._set_mode(MAIN_MENU_ITEMS[self._menu_sel][0])
 
     def _run_channels(self):
         if not self._channel_order:
@@ -767,8 +876,9 @@ class MeshcoreApp(BaseApp):
         if channel is None:
             self.page.infobar_right.set_text("Unknown channel")
             return
+        now = int(time.time())
         try:
-            packet = GroupText(self.identity, channel, message).to_bytes()
+            packet = GroupText(self.identity, channel, message, timestamp=now).to_bytes()
         except Exception as e:
             import sys
             print("[MeshCore] Group TXT packet build failed:", e)
@@ -778,7 +888,6 @@ class MeshcoreApp(BaseApp):
         print("[MeshCore] Sending groupt text Packet:", packet.hex())
         self._transmit(packet)
 
-        now = int(time.time())
         messageObj = ChannelMessage(now, now, self._node_name(), message, 0, 0)
         channel = self.channels.get(self.active_channel_id)
         # If no message arrived channels is not initialized, this whole thing needs a good refactoring
@@ -931,20 +1040,8 @@ class MeshcoreApp(BaseApp):
             self.page.create_menubar(["", "", "Back", "Menu", "Home"])
             self.page.replace_screen()
             return
-        if c.last_seen:
-            t = time.localtime(c.last_seen)
-            seen = "{:04d}-{:02d}-{:02d} {:02d}:{:02d}".format(
-                t[0], t[1], t[2], t[3], t[4])
-        else:
-            seen = "never"
-        lines = [
-            "Name: {}".format(c.display_name),
-            "Key:  {}".format(c.pubkey_hex[:32]),
-            "      {}".format(c.pubkey_hex[32:]),
-            "Favorite: {}".format("yes" if c.favorite else "no"),
-            "Flags: 0x{:02x}".format(c.flags),
-            "Last seen: {}".format(seen),
-        ]
+        lines = self._contact_info_lines(c)
+        lines.append("Flags: 0x{:02x}".format(c.flags))
         self._content_label("\n".join(lines))
         fav_label = "Unfav" if c.favorite else "Fav"
         self.page.create_menubar([fav_label, "Delete", "Back", "Menu", "Home"])
@@ -985,9 +1082,73 @@ class MeshcoreApp(BaseApp):
         self.page.create_content()
         self.page.add_message_rows(1, left_width=90)
         self._view_msg_count = -1
+        self._view_msg_tail = None
+        self._dm_status_key = None
         self.compose_active = False
+        self._dm_info = False
         self._refresh_dm_view()
-        self.page.create_menubar(["Send", "", "Back", "Menu", "Home"])
+        if c and not c.has_pubkey:
+            self.page.infobar_right.set_text("no public key")
+        self.page.create_menubar(["Send", "Info", "Back", "Menu", "Home"])
+        self.page.replace_screen()
+
+    def _contact_crypto_line(self, c):
+        if not self.identity or not c or not c.has_pubkey:
+            return "ECDH: n/a"
+        try:
+            peer = bytes.fromhex(c.pubkey_hex)
+            secret = self.identity.shared_secret(peer)
+            if not any(secret):
+                return "ECDH: bad (zero)"
+            return "ECDH: ok  hash[0]={:02x}".format(secret[0])
+        except Exception as e:
+            return "ECDH: err"
+
+    def _contact_info_lines(self, c):
+        if c.last_seen:
+            t = time.localtime(c.last_seen)
+            seen = "{:04d}-{:02d}-{:02d} {:02d}:{:02d}".format(
+                t[0], t[1], t[2], t[3], t[4])
+            via = "advert"
+        elif c.has_pubkey:
+            seen = "not this session"
+            via = "saved key"
+        else:
+            seen = "never"
+            via = "name only"
+        dup = sum(
+            1 for x in contacts.all()
+            if x.display_name.lower() == c.display_name.lower()
+        )
+        lines = [
+            c.display_name,
+            "Public key: {}".format("yes, 32 bytes" if c.has_pubkey else "MISSING"),
+        ]
+        if dup > 1:
+            lines.append("Warn: {} nodes named '{}'".format(dup, c.display_name))
+        if c.has_pubkey:
+            lines.append("Key id: {}…".format(c.pubkey_hex[:16]))
+            lines.append(c.pubkey_hex[:32])
+            lines.append(c.pubkey_hex[32:])
+            lines.append(self._contact_crypto_line(c))
+        else:
+            lines.append("Groups only send the name.")
+            lines.append("DM needs an advert first.")
+        lines.append("Via: {}   fav: {}".format(via, "yes" if c.favorite else "no"))
+        lines.append("Last advert: {}".format(seen))
+        return lines
+
+    def _show_dm_info(self):
+        c = contacts.get(self.active_dm_key)
+        self._dm_info = True
+        self.page = PageButBetter()
+        self.page.create_infobar(["Contact info", "F3 back"])
+        self.page.create_content()
+        if not c:
+            self._content_label("Contact no longer available.")
+        else:
+            self._content_label("\n".join(self._contact_info_lines(c)))
+        self.page.create_menubar(["", "", "Back", "Menu", "Home"])
         self.page.replace_screen()
 
     def _refresh_dm_view(self):
@@ -995,17 +1156,27 @@ class MeshcoreApp(BaseApp):
         msgs = self.dm_messages.get(self.active_dm_key)
         count = len(msgs) if msgs else 0
 
-        has_sending = False
-        if msgs:
-            for m in msgs:
-                if m.outgoing and not m.delivered and (time.time() - m.msg_time <= 15):
-                    has_sending = True
-                    break
-
-        if count == self._view_msg_count and not has_sending:
+        now = time.time()
+        # Rebuild when an ACK lands or the last retry's wait runs out. The row
+        # count stays the same across attempts, so the line updates in place.
+        status_key = tuple(
+            (m.delivered, self._dm_send_pending(m, now))
+            for m in msgs
+            if m.outgoing
+        ) if msgs else ()
+        # Same full-buffer case as channels: length stays at dm_buffer_len
+        # when a new message replaces the oldest.
+        tail = msgs[-1] if count else None
+        if (
+            count == self._view_msg_count
+            and tail is self._view_msg_tail
+            and status_key == self._dm_status_key
+        ):
             return
 
         self._view_msg_count = count
+        self._view_msg_tail = tail
+        self._dm_status_key = status_key
         if not msgs:
             self.page.populate_message_rows([("", "No messages yet.")])
             return
@@ -1018,16 +1189,26 @@ class MeshcoreApp(BaseApp):
             if m.outgoing:
                 if m.delivered:
                     status = ("Delivered", styles.lvg_color_green, styles.hackaday_white)
-                elif time.time() - m.msg_time > 15:
-                    status = ("Failed", styles.lvg_color_red, styles.hackaday_white)
-                else:
+                elif self._dm_send_pending(m, time.time()):
                     status = ("Sending", styles.hackaday_grey, styles.hackaday_white)
+                else:
+                    status = ("Failed", styles.lvg_color_red, styles.hackaday_white)
                 display.append((time_str, "{}: {}".format(who, m.text), status))
             else:
                 display.append((time_str, "{}: {}".format(who, m.text)))
         self.page.populate_message_rows(display)
 
     def _run_dm_chat(self):
+        if self._dm_info:
+            if self.badge.keyboard.f2() or self.badge.keyboard.f3() or self.badge.keyboard.escape_pressed:
+                self._dm_info = False
+                self._build_dm_chat()
+            return
+
+        if not self.compose_active and self.badge.keyboard.f2():
+            self._show_dm_info()
+            return
+
         if not self.compose_active and self.badge.keyboard.f1():  # Compose
             self.page.create_text_box()
             self.compose_active = True
@@ -1060,6 +1241,90 @@ class MeshcoreApp(BaseApp):
         elif key == self.badge.keyboard.DOWN:
             self.page.scroll_down(scroll)
 
+    def _dm_send_pending(self, msg, now):
+        """True while this outgoing DM should still show as Sending.
+
+        Attempts 0..2 always keep the row in Sending. After attempt 3 the row
+        stays Sending until that attempt's wait expires, then it is Failed.
+        """
+        if msg.delivered:
+            return False
+        if msg.attempt < DM_MAX_ATTEMPTS - 1:
+            return True
+        return now < msg.next_retry_at
+
+    def _build_dm_packet(self, msg, attempt):
+        """Build the flood packet for one attempt. None if it cannot be built."""
+        c = contacts.get(msg.peer_key) if msg.peer_key else None
+        if not self.identity or c is None or not c.has_pubkey:
+            print("[MeshCore] DM attempt {} not sent (no key)".format(attempt))
+            return None
+        try:
+            packet_obj = DirectText(
+                self.identity, c, msg.text,
+                route_type=RouteType.FLOOD,
+                timestamp=int(msg.msg_time),
+                attempt=attempt,
+            )
+            return packet_obj.to_bytes(), bytes(packet_obj.expected_ack)[:4]
+        except Exception as e:
+            import sys
+            print("[MeshCore] DM attempt {} build failed:".format(attempt), e)
+            sys.print_exception(e)
+            return None
+
+    def _commit_dm_attempt(self, msg, attempt, packet, expected_ack):
+        """Record this attempt on the existing row and queue the LoRa send."""
+        print("[MeshCore] DM attempt {} ack {}".format(attempt, expected_ack.hex()))
+        self._transmit(packet)
+        msg.attempt = attempt
+        msg.ack_hash = expected_ack
+        if expected_ack not in msg.ack_hashes:
+            msg.ack_hashes.append(expected_ack)
+        msg.next_retry_at = time.time() + self._flood_retry_wait_s(len(packet))
+        # Hold the radio for one interval after every TX, including the first.
+        if self._dm_retry_quiet_until < msg.next_retry_at:
+            self._dm_retry_quiet_until = msg.next_retry_at
+
+    def _flood_retry_wait_s(self, packet_len):
+        """MeshCore flood ACK wait: 500 ms + 16 times the packet airtime."""
+        airtime_us = 0
+        radio = getattr(getattr(self.badge, "lora", None), "radio", None)
+        if radio is not None:
+            try:
+                airtime_us = radio.getTimeOnAir(packet_len) or 0
+            except Exception:
+                airtime_us = 0
+        return (500 + 16 * (airtime_us / 1000.0)) / 1000.0
+
+    def _service_dm_retries(self):
+        """Send the next flood attempt for one DM whose wait has elapsed.
+
+        Called from the foreground and background loops. Does not block; the
+        radio send is the existing async task. At most one retry goes out per
+        call, and the next one waits out the flood round-trip.
+        """
+        now = time.time()
+        if now < self._dm_retry_quiet_until:
+            return
+        for thread in self.dm_messages.values():
+            for msg in thread:
+                if not msg.outgoing or msg.delivered:
+                    continue
+                if msg.attempt >= DM_MAX_ATTEMPTS - 1:
+                    continue
+                if not msg.next_retry_at or now < msg.next_retry_at:
+                    continue
+                attempt = msg.attempt + 1
+                built = self._build_dm_packet(msg, attempt)
+                if not built:
+                    msg.attempt = attempt
+                    msg.next_retry_at = now + self._flood_retry_wait_s(32)
+                else:
+                    self._commit_dm_attempt(msg, attempt, built[0], built[1])
+                self._dm_retry_quiet_until = msg.next_retry_at
+                return
+
     def _send_direct_txt(self, message):
         if not self.identity:
             self.page.infobar_right.set_text("No identity")
@@ -1068,20 +1333,19 @@ class MeshcoreApp(BaseApp):
         if c is None:
             self.page.infobar_right.set_text("Unknown contact")
             return
-        try:
-            packet_obj = DirectText(self.identity, c, message)
-            packet = packet_obj.to_bytes()
-            expected_ack = packet_obj.expected_ack
-        except Exception as e:
-            import sys
-            print("[MeshCore] DM packet build failed:", e)
-            sys.print_exception(e)
+        if not c.has_pubkey:
+            self.page.infobar_right.set_text("No public key")
+            return
+        now = int(time.time())
+        msg = DirectMessage(now, now, True, message)
+        msg.peer_key = self.active_dm_key
+        built = self._build_dm_packet(msg, 0)
+        if not built:
             self.page.infobar_right.set_text("Build error")
             return
-        print("[MeshCore] Sending DM packet:", packet.hex())
-        self._transmit(packet)
-        now = int(time.time())
-        self._append_dm(self.active_dm_key, DirectMessage(now, now, True, message, expected_ack))
+        # One row. Later attempts update ack_hash on this same object.
+        self._append_dm(self.active_dm_key, msg)
+        self._commit_dm_attempt(msg, 0, built[0], built[1])
 
     # ------------------------------------------------------------------
     # Advert flow

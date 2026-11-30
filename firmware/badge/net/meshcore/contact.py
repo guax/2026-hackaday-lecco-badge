@@ -27,6 +27,21 @@ class Contact:
     def short_key(self):
         return self.pubkey_hex[:12]
 
+    @property
+    def has_pubkey(self):
+        """True when this contact has a full 32-byte Ed25519 key.
+
+        Group messages only carry a display name. The key arrives in an advert.
+        """
+        h = self.pubkey_hex or ""
+        if len(h) != 64:
+            return False
+        try:
+            int(h, 16)
+        except ValueError:
+            return False
+        return True
+
     def __repr__(self):
         return "Contact({!r}, fav={})".format(self.display_name, self.favorite)
 
