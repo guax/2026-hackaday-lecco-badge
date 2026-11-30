@@ -5,8 +5,9 @@ which is X25519 ECDH over the Curve25519 forms of the two nodes' Ed25519
 identity keys. The badge's `ucryptography` build has no X25519 primitive, so
 this implements it directly.
 
-- The scalar is `clamp(SHA512(seed)[:32])` (the standard Ed25519 expansion);
-  the SHA-512 is computed by the caller (see Identity.shared_secret).
+- The scalar is the first 32 bytes of orlp's expanded Ed25519 private key
+  (`ed25519_key_exchange` / MeshCore `calcSharedSecret`); clamping matches
+  orlp inside `key_exchange` (see `Identity._orlp_private_key`).
 - The peer's 32-byte Ed25519 public key (Edwards y) is converted to the
   Montgomery u-coordinate via u = (1 + y) / (1 - y) mod p.
 - A standard Montgomery ladder then yields the 32-byte shared secret.

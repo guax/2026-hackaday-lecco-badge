@@ -7,6 +7,9 @@ cipher is AES-128-ECB with a 2-byte HMAC-SHA256 tag, exactly as channels.
 Payload layout:  dest_hash(1) + src_hash(1) + mac(2) + ciphertext
   - dest_hash / src_hash are the first byte of the destination / source pubkey.
 Plaintext layout: timestamp(4 LE) + flags(1) + text (UTF-8), zero-padded to 16.
+flags: bits 0-1 are the send attempt (0..3); bits 2-7 are the text type
+(0 = plain). Retries reuse the timestamp and the text and only change flags,
+so the receiver can dedupe while the ACK hash still matches the packet sent.
 """
 
 import struct
@@ -24,7 +27,8 @@ DecodedDirectText = namedtuple(
     ["sender_key", "sender_name", "text", "timestamp", "ack_hash"],
 )
 
-# Text-message flags byte; low bits are the text type (0 = plain UTF-8).
+# Text type lives in the high bits (0 = plain UTF-8). The low 2 bits are the
+# flood attempt, matching BaseChatMesh::composeMsgPacket: (txt_type << 2) | attempt.
 _TXT_TYPE_PLAIN = 0x00
 
 
@@ -32,22 +36,28 @@ class DirectText(Packet):
     payload_type = PayloadType.TXT_MSG
 
     def __init__(self, identity, contact, message, route_type=RouteType.FLOOD,
-                 timestamp=None):
-        """Build an encrypted direct message to `contact`."""
+                 timestamp=None, attempt=0):
+        """Build an encrypted direct message to `contact`.
+
+        `attempt` is 0..3 and is stored in the low 2 bits of the flags byte.
+        Pass the same `timestamp` on every retry; the ACK hash changes with flags.
+        """
         self.identity = identity
         self.contact = contact
         self.message = message
-        ts = int(time.time()) if timestamp is None else timestamp
+        self.attempt = int(attempt) & 3
+        ts = int(time.time()) if timestamp is None else int(timestamp)
         peer_pub = bytes.fromhex(contact.pubkey_hex)
         secret = identity.shared_secret(peer_pub)
         payload, self.expected_ack = self._build_payload(ts, secret, peer_pub)
         super().__init__(payload, route_type)
 
     def _build_payload(self, timestamp, secret, peer_pub):
-        plaintext = struct.pack("<IB", timestamp, _TXT_TYPE_PLAIN) \
-            + self.message.encode("utf-8")
-            
+        flags = (_TXT_TYPE_PLAIN << 2) | (self.attempt & 3)
         body = self.message.encode("utf-8")
+        plaintext = struct.pack("<IB", timestamp, flags) + body
+        # SHA256(timestamp + flags + text + our pubkey)[:4]. Flags differ per
+        # attempt, so this hash must be recomputed for every retry.
         expected_ack = sha256(plaintext[:5] + body + self.identity.public_key)[:4]
         
         pad_len = 16 - (len(plaintext) % 16)

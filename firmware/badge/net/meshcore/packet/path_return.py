@@ -69,13 +69,16 @@ class PathReturn(Packet):
                 if hmac_sha256(secret, ciphertext)[:2] != mac:
                     continue
                 plaintext = decrypt_aes_ecb(secret, ciphertext)
-                if len(plaintext) < 1:
+                if len(plaintext) < 2:
                     continue
-                path_len = plaintext[0] & 0x3F
-                extra_idx = 1 + path_len
+                # path_len byte: high 2 bits = hash_size-1, low 6 bits = hop count.
+                path_len_byte = plaintext[0]
+                hash_size = ((path_len_byte >> 6) & 0x03) + 1
+                hop_count = path_len_byte & 0x3F
+                extra_idx = 1 + hash_size * hop_count
                 if extra_idx < len(plaintext):
                     extra_type = plaintext[extra_idx] & 0x0F
-                    extra = plaintext[extra_idx+1:]
+                    extra = plaintext[extra_idx + 1:]
                     return DecodedPathReturn(contact.pubkey_hex, extra_type, extra)
             except Exception:
                 pass
